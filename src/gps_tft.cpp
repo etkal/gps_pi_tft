@@ -25,31 +25,33 @@
 #include <stdio.h>
 #include <string>
 #include <iostream>
+#include <chrono>
 #include <math.h>
 #include <iomanip>
+#include <mutex>
+#include <thread>
+#include <ctime>
+#include <cctype>
+#include <algorithm>
+#include <optional>
+#include <stdexcept>
 
-#include "ili_tft.h"
+#include "display/display.h"
+#include "font/font_factory.h"
+#include "common/timemgr.h"
+#include "common/log.h"
 #include "gps_tft.h"
+#if defined(DISPLAY_ST7735S_HAT)
+#include "hardware/ili_tft.h"
+#endif
 
-#define SAT_ICON_RADIUS 4
-
-constexpr uint TFT_CHAR_WIDTH  = 8;
-constexpr uint TFT_CHAR_HEIGHT = 8;
-constexpr uint TFT_COL_WIDTH   = (TFT_CHAR_WIDTH);
-constexpr uint TFT_LINE_HEIGHT = (TFT_CHAR_HEIGHT + 1);
-constexpr uint PAD_CHARS_X     = 2;
-constexpr uint PAD_CHARS_Y     = 2;
-constexpr uint X_PAD           = PAD_CHARS_X * TFT_CHAR_WIDTH;
-constexpr uint Y_PAD           = PAD_CHARS_Y * TFT_LINE_HEIGHT;
-
-constexpr double pi = 3.14159265359;
-
-GPS_TFT::GPS_TFT(ILI_TFT::Shared spDisplay, GPS::Shared spGPS, LED::Shared spLED, float GMToffset)
-    : m_spDisplay(spDisplay),
+GPS_TFT::GPS_TFT(Display::Shared spDisplay, GPS::Shared spGPS, LED::Shared spLED)
+    : GPSDevice(spDisplay),
       m_spGPS(spGPS),
       m_spLED(spLED),
-      m_GMToffset(GMToffset)
+      m_bRunning(false)
 {
+    m_satIconRadius = Width() == 128 && Height() == 128 ? 2 : 4;
 }
 
 GPS_TFT::~GPS_TFT()
@@ -58,18 +60,19 @@ GPS_TFT::~GPS_TFT()
 
 bool GPS_TFT::Initialize()
 {
-    m_spDisplay->Reset();
-    if (!m_spDisplay->Initialize())
+    showSplashScreen();
+    SetFont(get_recommended_font(m_spDisplay->RecommendedFontSize()));
+    if (Width() == 128 && Height() == 128)
     {
-        return false;
+        m_spGPSData = std::make_shared<GPSData>();
+        renderUI();
     }
-
-    m_spDisplay->Clear(COLOUR_BLACK);
-
-    // m_spDisplay->SetQuadrant(m_spDisplay->GetQuadrants().front());
-    // m_spDisplay->Fill(COLOUR_BLACK);
-    drawText(0, "Waiting for GPS", COLOUR_WHITE, false, 0);
-    m_spDisplay->Show();
+    else
+    {
+        m_spDisplay->DoQuadrants([this]() {
+            drawText(0, "Waiting for GPS", COLOUR_WHITE, false, 0);
+        });
+    }
 
     m_spGPS->SetSentenceCallback(this, sentenceCB);
     m_spGPS->SetGpsDataCallback(this, gpsDataCB);
@@ -77,18 +80,223 @@ bool GPS_TFT::Initialize()
     return true;
 }
 
-void GPS_TFT::Run()
+void GPS_TFT::showSplashScreen()
 {
-    m_spGPS->Run();
+#if defined(NDEBUG)
+    constexpr auto splashDelay = std::chrono::milliseconds(1000);
+#else
+    constexpr auto splashDelay = std::chrono::milliseconds(2000);
+#endif
+    struct NamedColour
+    {
+        const char* name;
+        uint16_t value;
+    };
+    static const NamedColour colours[] = {
+        {"BLACK",   COLOUR_BLACK  },
+        {"MAROON",  COLOUR_MAROON },
+        {"GREEN",   COLOUR_GREEN  },
+        {"OLIVE",   COLOUR_OLIVE  },
+        {"NAVY",    COLOUR_NAVY   },
+        {"PURPLE",  COLOUR_PURPLE },
+        {"TEAL",    COLOUR_TEAL   },
+        {"SILVER",  COLOUR_SILVER },
+        {"GRAY",    COLOUR_GRAY   },
+        {"RED",     COLOUR_RED    },
+        {"LIME",    COLOUR_LIME   },
+        {"YELLOW",  COLOUR_YELLOW },
+        {"BLUE",    COLOUR_BLUE   },
+        {"FUCHSIA", COLOUR_FUCHSIA},
+        {"AQUA",    COLOUR_AQUA   },
+        {"WHITE",   COLOUR_WHITE  },
+    };
+    const int cellWidth     = Width() / 4;
+    const int cellHeight    = Height() / 4;
+    const auto* paletteFont = get_recommended_font(m_spDisplay->RecommendedFontSize());
+    if (cellWidth < 7 * paletteFont->width + 3 || cellHeight < 2 * paletteFont->height + 3)
+    {
+        paletteFont = get_terminus_font(12);
+    }
+    SetFont(paletteFont);
+
+    m_spDisplay->DoQuadrants([this, cellWidth, cellHeight, paletteFont]() {
+        for (int i = 0; i < 16; ++i)
+        {
+            const int col    = i % 4;
+            const int row    = i / 4;
+            const int x      = col * cellWidth;
+            const int y      = row * cellHeight;
+            const int width  = col == 3 ? Width() - x : cellWidth;
+            const int height = row == 3 ? Height() - y : cellHeight;
+            const auto color = colours[i].value;
+            FillRect(x, y, width, height, color);
+            const unsigned r         = ((color >> 11) & 0x1f) * 255 / 31;
+            const unsigned g         = ((color >> 5) & 0x3f) * 255 / 63;
+            const unsigned b         = (color & 0x1f) * 255 / 31;
+            const uint16_t textColor = (299 * r + 587 * g + 114 * b) / 1000 > 140 ? COLOUR_BLACK : COLOUR_WHITE;
+
+            const int padding         = width >= 7 * paletteFont->width + 3 ? 3 : 0;
+            const size_t charsPerLine = (width - padding) / paletteFont->width;
+            int textY                 = y + padding;
+            char hex[7];
+            snprintf(hex, sizeof(hex), "0x%04X", static_cast<unsigned>(color));
+            for (const std::string text : {std::string(colours[i].name), std::string(hex)})
+            {
+                for (size_t pos = 0; charsPerLine && pos < text.size(); pos += charsPerLine)
+                {
+                    if (textY + paletteFont->height > y + height)
+                        break;
+                    Text(text.substr(pos, charsPerLine).c_str(), x + padding, textY, textColor);
+                    textY += paletteFont->height;
+                }
+            }
+        }
+    });
+    std::this_thread::sleep_for(splashDelay);
+
+    const std::string message     = "ET GPS TFT";
+    const BitmapFont* messageFont = get_terminus_font(24);
+    for (int height : {24, 18, 14, 12, 8})
+    {
+        messageFont = get_terminus_font(height);
+        if (message.size() * messageFont->width <= Width() && messageFont->height <= Height())
+            break;
+    }
+    SetFont(messageFont);
+    m_spDisplay->DoQuadrants([this, &message, messageFont]() {
+        const int x = (Width() - static_cast<int>(message.size() * messageFont->width)) / 2;
+        const int y = (Height() - messageFont->height) / 2;
+        Text(message.c_str(), x, y, COLOUR_RED);
+    });
+    std::this_thread::sleep_for(splashDelay);
+}
+
+void GPS_TFT::Start()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mtxRunning);
+        m_bRunning = true;
+    }
+    m_spGPS->Start();
 }
 
 void GPS_TFT::Stop()
 {
-    printf("\nCleaning up and exiting...\n");
+    {
+        std::lock_guard<std::mutex> lock(m_mtxRunning);
+        m_bRunning = false;
+    }
     m_spGPS->Stop();
-    m_spDisplay->Stop();
+    printf("\nCleaning up GPS_TFT...\n");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    m_spDisplay->Clear(COLOUR_BLACK);
+    m_spDisplay->Clear();
+}
+
+bool GPS_TFT::IsRunning() const
+{
+    std::lock_guard<std::mutex> lock(m_mtxRunning);
+    return m_bRunning;
+}
+
+void GPS_TFT::DoWork()
+{
+    if (!IsRunning())
+        return;
+
+    m_spGPS->DoWork();
+    std::vector<ButtonEventData> events;
+    {
+        std::lock_guard<std::mutex> lock(m_buttonMutex);
+        events.swap(m_buttonEvents);
+    }
+    if (!events.empty() && Width() == 128 && Height() == 128)
+    {
+        bool update = false;
+        for (const auto& event : events)
+            update |= handleButtonEvent(event);
+        if (update)
+            renderUI();
+    }
+}
+
+void GPS_TFT::QueueButtonEvent(uint pin, ButtonEvent event)
+{
+    if (event != ButtonEvent::None)
+    {
+        std::lock_guard<std::mutex> lock(m_buttonMutex);
+        m_buttonEvents.push_back({pin, event});
+    }
+}
+
+bool GPS_TFT::handleButtonEvent(const ButtonEventData& event)
+{
+#if defined(DISPLAY_ST7735S_HAT)
+    if (event.pin == BUTTON_KEY3)
+    {
+        if (event.type != ButtonEvent::Tap)
+            return false;
+        auto* display = dynamic_cast<ST7735S_HAT*>(m_spDisplay.get());
+        if (!display)
+            throw std::logic_error("Key3 rotation requires an ST7735S HAT display");
+        display->RotateClockwise();
+        return true;
+    }
+    if (event.pin != BUTTON_KEY1)
+        return false;
+#endif
+    {
+        if (event.type == ButtonEvent::Tap)
+        {
+            switch (m_compactMode)
+            {
+            case CompactMode::Time:
+                m_compactMode = CompactMode::Signal;
+                break;
+            case CompactMode::Signal:
+                m_compactMode = CompactMode::Position;
+                break;
+            case CompactMode::Position:
+                m_compactMode = CompactMode::Speed;
+                break;
+            case CompactMode::Speed:
+                m_compactMode = CompactMode::Time;
+                break;
+            }
+        }
+        else if (event.type == ButtonEvent::Press)
+        {
+            switch (m_compactMode)
+            {
+            case CompactMode::Speed:
+                switch (m_speedUnit)
+                {
+                case SpeedUnit::Mph:
+                    m_speedUnit = SpeedUnit::Kph;
+                    break;
+                case SpeedUnit::Kph:
+                    m_speedUnit = SpeedUnit::Knots;
+                    break;
+                case SpeedUnit::Knots:
+                    m_speedUnit = SpeedUnit::Mph;
+                    break;
+                }
+                break;
+            case CompactMode::Time:
+                m_textTime = !m_textTime;
+                break;
+            case CompactMode::Position:
+                m_altitudeFeet = !m_altitudeFeet;
+                break;
+            case CompactMode::Signal:
+                break;
+            }
+        }
+        else if (event.type == ButtonEvent::LongPress)
+        {
+            m_compactMode = CompactMode::Signal;
+        }
+    }
+    return true;
 }
 
 void GPS_TFT::sentenceCB(void* pCtx, std::string strSentence)
@@ -104,7 +312,7 @@ void GPS_TFT::gpsDataCB(void* pCtx, GPSData::Shared spGPSData)
 
 void GPS_TFT::updateUI(GPSData::Shared spGPSData)
 {
-    m_spGPSData = spGPSData;
+    m_spGPSData = std::make_shared<GPSData>(*spGPSData);
     if (m_spLED)
     {
         if (m_spGPSData->bHasPosition)
@@ -115,228 +323,176 @@ void GPS_TFT::updateUI(GPSData::Shared spGPSData)
         {
             m_spLED->SetPixel(0, led_red);
         }
-        m_spLED->Blink_ms(10);
+        m_spLED->Blink_ms(0, 10);
     }
 
+#if !defined(NDEBUG)
+    auto startTime = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    static uint64_t showTime = 0;
+#endif
+    renderUI();
+#if !defined(NDEBUG)
+    showTime = static_cast<uint64_t>(
+                   std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) -
+               startTime;
+    LogInfo("Frame show: " + std::to_string(showTime / 1000) + "ms");
+#endif
+}
+
+void GPS_TFT::renderUI()
+{
     uint16_t nWidth  = m_spDisplay->Width();
     uint16_t nHeight = m_spDisplay->Height();
+    const uint X_PAD = getCharWidth();
 
     for (auto nQuadrant : m_spDisplay->GetQuadrants())
     {
         m_spDisplay->SetQuadrant(nQuadrant);
         m_spDisplay->Fill(COLOUR_BLACK);
 
+        if (nWidth == 128 && nHeight == 128)
+        {
+            drawCompactUI();
+            m_spDisplay->Show();
+            continue;
+        }
+
+        const auto& spGPSData = m_spGPSData;
         // Draw the satellite map on the left half of the screen
         // Draw satellite grid, 3 rings
-        if (m_spDisplay->Width() > m_spDisplay->Height())
+        if (m_spDisplay->Landscape())
         {
-            drawSatGrid(nWidth / 4 + X_PAD, nHeight / 2, nWidth / 4 - X_PAD / 2, 3);
+            drawSatGrid(m_spGPSData, nWidth / 4 + getCharWidth(), nHeight / 2, nWidth / 4 - getCharWidth() / 2, 3);
         }
         else
         {
-            drawSatGrid(nWidth / 3 + X_PAD, nHeight / 2, nWidth / 3 - X_PAD / 2, 3);
+            drawSatGrid(m_spGPSData, nWidth / 3 + getCharWidth(), nHeight / 2, nWidth / 3 - getCharWidth() / 2, 3);
         }
 
         // Draw fix and #sats text
-        drawText(0, spGPSData->strMode3D + (m_spGPSData->bExternalAntenna ? " *" : ""), COLOUR_WHITE, false, X_PAD);
-        drawText(3, spGPSData->strNumSats, COLOUR_WHITE, true, X_PAD);
+        drawText(1, spGPSData->strMode3D + (m_spGPSData->bExternalAntenna ? "*" : ""), COLOUR_WHITE, false, X_PAD);
+        drawText(5, spGPSData->strNumSats, COLOUR_WHITE, true, X_PAD);
 
         if (!spGPSData->strGPSTime.empty())
         {
-            drawText(6, spGPSData->strGPSTime, COLOUR_WHITE, true, X_PAD);
+            drawText(7, spGPSData->strGPSTime, COLOUR_WHITE, true, X_PAD);
         }
         if (!spGPSData->strLatitude.empty())
         {
-            drawText(0, spGPSData->strLatitude, COLOUR_WHITE, true, X_PAD);
-            drawText(1, spGPSData->strLongitude, COLOUR_WHITE, true, X_PAD);
-            drawText(2, spGPSData->strAltitude, COLOUR_WHITE, true, X_PAD);
+            drawText(1, spGPSData->strLatitude, COLOUR_WHITE, true, X_PAD);
+            drawText(2, spGPSData->strLongitude, COLOUR_WHITE, true, X_PAD);
+            drawText(3, spGPSData->strAltitude, COLOUR_WHITE, true, X_PAD);
             drawText(4, spGPSData->strSpeed, COLOUR_WHITE, true, X_PAD);
         }
 
-#if defined(VOLTAGE_DISPLAY)
-        if (!strVsys.empty())
-        {
-            drawText(8, strVsys, COLOUR_WHITE, true, X_PAD);
-        }
-#endif
-
         // Draw clock
-        if (!spGPSData->strGPSTime.empty())
+        std::tm localTime{};
+        if (TimeMgr::LocalTimeFromGps(spGPSData->strGPSTimeRaw, spGPSData->strGPSDateRaw, localTime))
         {
-            uint radius = m_spDisplay->Width() <= 320 ? TFT_LINE_HEIGHT * 6 / 2 : TFT_LINE_HEIGHT * 10 / 2;
-            uint xPos   = m_spDisplay->Width() > m_spDisplay->Height() ? nWidth / 2 : nWidth / 3;
-            drawClock(xPos, TFT_LINE_HEIGHT * PAD_CHARS_Y, radius, spGPSData->strGPSTime);
+            uint radius = m_spDisplay->ShorterSide() / 8;
+            uint xPos   = m_spDisplay->Landscape() ? nWidth / 2 : nWidth / 3 + getCharWidth() - radius;
+            drawClock(xPos + radius, getLineAdvance() + radius, radius, localTime);
         }
 
         // Draw bar graph
         if (m_spGPSData->mSatList.size() > 0)
         {
-            uint xPos   = nWidth / 2;
-            uint yPos   = m_spDisplay->Width() > m_spDisplay->Height() ? nHeight / 2 : nHeight * 3 / 4;
-            uint width  = nWidth / 2 - X_PAD;
-            uint height = m_spDisplay->Width() > m_spDisplay->Height() ? nHeight / 2 - Y_PAD : nHeight / 4 - Y_PAD;
-            drawBarGraph(xPos, yPos, width, height);
+            uint xPos   = m_spDisplay->Landscape() ? nWidth / 2 : nWidth / 4;
+            uint yPos   = m_spDisplay->Landscape() ? nHeight * 2 / 3 : nHeight * 3 / 4;
+            uint width  = m_spDisplay->Landscape() ? nWidth / 2 - X_PAD : 3 * nWidth / 4 - X_PAD;
+            uint height = m_spDisplay->Landscape() ? nHeight / 3 - getLineAdvance() : nHeight / 4 - getLineAdvance();
+            drawBarGraph(m_spGPSData, xPos, yPos, width, height);
         }
 
         // blit the framebuf to the display quadrant
         m_spDisplay->Show();
     }
-
-    m_spGPSData.reset();
 }
 
-void GPS_TFT::drawSatGrid(uint xCenter, uint yCenter, uint radius, uint nRings)
+void GPS_TFT::drawCompactUI()
 {
-    for (uint i = 1; i <= nRings; ++i)
+    const auto& data = *m_spGPSData;
+    SetFont(get_terminus_font(12));
+    drawSatGrid(m_spGPSData, 38, 32, 26, 2);
+    drawText(0, data.strMode3D + (data.bExternalAntenna ? "*" : ""), COLOUR_WHITE, false);
+    drawText(3, data.strNumSats);
+    if (!data.strLatitude.empty())
     {
-        m_spDisplay->Ellipse(xCenter, yCenter, radius * i / nRings, radius * i / nRings, COLOUR_WHITE);
+        drawText(0, data.strLatitude);
+        drawText(1, data.strLongitude);
+        drawText(2, m_altitudeFeet ? data.strAltitudeFeet : data.strAltitude);
     }
+    Text(data.strGPSTime.c_str(), Width() - data.strGPSTime.size() * getCharWidth(), 52, COLOUR_WHITE);
 
-    m_spDisplay->VLine(xCenter, yCenter - radius - 2, 2 * radius + 5, COLOUR_WHITE);
-    m_spDisplay->HLine(xCenter - radius - 2, yCenter, 2 * radius + 5, COLOUR_WHITE);
-    m_spDisplay->Text("N", xCenter - TFT_CHAR_WIDTH / 2, yCenter - radius - TFT_CHAR_HEIGHT, COLOUR_RED);
-    // m_spDisplay->Text("'", xCenter-6, yCenter-radius-TFT_CHAR_HEIGHT/2, COLOUR_RED);
-    // m_spDisplay->Text("`", xCenter-2, yCenter-radius-TFT_CHAR_HEIGHT/2, COLOUR_RED);
+    auto centered = [this](const std::string& text, int y) {
+        Text(text.c_str(), (static_cast<int>(Width()) - static_cast<int>(text.size() * getCharWidth())) / 2, y, COLOUR_WHITE);
+    };
 
-    int satRadius = SAT_ICON_RADIUS / 2;
-    if (!m_spGPSData->strLatitude.empty())
+    if (m_compactMode == CompactMode::Speed)
     {
-        satRadius = SAT_ICON_RADIUS;
-    }
-    for (auto oEntry : m_spGPSData->mSatList)
-    {
-        auto oSat    = oEntry.second;
-        double elrad = oSat.m_el * pi / 180;
-        double azrad = oSat.m_az * pi / 180;
-        drawCircleSat(xCenter, yCenter, radius, elrad, azrad, satRadius, COLOUR_WHITE, COLOUR_BLACK);
-        for (auto nSat : m_spGPSData->vUsedList)
+        const std::string& speed = m_speedUnit == SpeedUnit::Mph   ? data.strSpeedMph
+                                   : m_speedUnit == SpeedUnit::Kph ? data.strSpeedKph
+                                                                   : data.strSpeedKts;
+        if (speed.empty())
+            centered("No GPS Speed", 88);
+        else
         {
-            if (oSat.m_num == nSat)
+            const auto space = speed.find(' ');
+            const auto value = speed.substr(0, space);
+            SetFont(get_terminus_font(value.size() <= 8 ? 32 : 18));
+            centered(value, 65);
+            SetFont(get_terminus_font(14));
+            if (space != std::string::npos)
+                centered(speed.substr(space + 1), 110);
+        }
+    }
+    else if (m_compactMode == CompactMode::Time)
+    {
+        if (data.strGPSTime.empty())
+            centered("No GPS Time", 88);
+        else
+        {
+            std::tm localTime{};
+            const bool hasLocalTime = TimeMgr::LocalTimeFromGps(data.strGPSTimeRaw, data.strGPSDateRaw, localTime);
+            if (hasLocalTime && !m_textTime)
+                drawClock(63, 95, 25, localTime);
+            else if (hasLocalTime)
             {
-                drawCircleSat(xCenter, yCenter, radius, elrad, azrad, satRadius, COLOUR_WHITE, COLOUR_BLUE);
-                break;
+                char buffer[32];
+                std::strftime(buffer, sizeof(buffer), "%m/%d/%y local", &localTime);
+                centered(buffer, 64);
+                std::strftime(buffer, sizeof(buffer), "%H:%M:%S", &localTime);
+                centered(buffer, 79);
+                const auto& date = data.strGPSDateRaw;
+                centered(date.substr(2, 2) + "/" + date.substr(0, 2) + "/" + date.substr(4, 2) + " UTC", 94);
+                centered(data.strGPSTime, 109);
+            }
+            else
+            {
+                centered("No local time", 75);
+                centered(data.strGPSTime, 95);
             }
         }
     }
-}
-
-void GPS_TFT::drawCircleSat(uint gridCenterX,
-                            uint gridCenterY,
-                            uint nGridRadius,
-                            float elrad,
-                            float azrad,
-                            uint satRadius,
-                            uint16_t color,
-                            uint16_t fillColor)
-{
-    // Draw satellite (fill first, then draw open circle)
-    int dx = (nGridRadius - SAT_ICON_RADIUS) * cos(elrad) * sin(azrad);
-    int dy = (nGridRadius - SAT_ICON_RADIUS) * cos(elrad) * -cos(azrad);
-    int x  = gridCenterX + dx;
-    int y  = gridCenterY + dy;
-    m_spDisplay->Ellipse(x, y, satRadius, satRadius, fillColor, true); // Clear area with fill
-    m_spDisplay->Ellipse(x, y, satRadius, satRadius, color);           // Draw circle without fill
-}
-
-void GPS_TFT::drawBarGraph(uint x, uint y, uint width, uint height)
-{
-    constexpr auto nMaxSats = 16;
-    uint barDelta           = std::max(std::min(TFT_CHAR_WIDTH + 4, width / nMaxSats), TFT_CHAR_WIDTH);
-    uint barWidth           = barDelta - 2;
-    uint barPosX            = x + width - (m_spGPSData->mSatList.size() * barDelta);
-    uint barHeightMax       = height - TFT_LINE_HEIGHT * 2;
-
-    for (auto oEntry : m_spGPSData->mSatList)
+    else if (m_compactMode == CompactMode::Signal)
     {
-        auto oSat      = oEntry.second;
-        uint rssi      = oSat.m_rssi;
-        uint barHeight = (int)((double)barHeightMax * (double)rssi / 64);
-        uint baseLineY = y + barHeightMax;
-        m_spDisplay->HLine(barPosX, baseLineY, barDelta, COLOUR_WHITE);
-        uint nSat = oSat.m_num;
-        std::stringstream oss;
-        oss << std::fixed << std::setw(2) << std::setfill('0') << std::setprecision(0) << nSat;
-        std::string strSatNum = oss.str();
-        uint charPosX         = barPosX + (barDelta - TFT_CHAR_WIDTH) / 2;
-        m_spDisplay->Text(strSatNum.substr(0, 1).c_str(), charPosX, baseLineY + 2, COLOUR_WHITE);
-        m_spDisplay->Text(strSatNum.substr(1, 1).c_str(), charPosX, baseLineY + TFT_CHAR_HEIGHT + 2, COLOUR_WHITE);
-        if (barHeight > 0)
-        {
-            m_spDisplay->Rect(barPosX + 1, baseLineY - barHeight + 1, barWidth, barHeight, COLOUR_WHITE);
-        }
-        for (auto nSat : m_spGPSData->vUsedList)
-        {
-            if (oSat.m_num == nSat)
-            {
-                if (barHeight > 0)
-                {
-                    m_spDisplay->Rect(barPosX + 2, baseLineY - barHeight + 2, barWidth - 2, barHeight - 2, COLOUR_BLUE, true);
-                }
-                break;
-            }
-        }
-        barPosX += barDelta;
+        if (data.mSatList.empty())
+            centered("No Satellites", 88);
+        else
+            drawBarGraph(m_spGPSData, 0, 66, Width(), 60);
     }
-}
-
-void GPS_TFT::drawClock(uint x, uint y, uint radius, std::string strTime)
-{
-    uint xCenter             = x + radius;
-    uint yCenter             = y + radius;
-    uint nHour               = atoi(strTime.substr(0, 2).c_str());
-    float hour               = (float)(nHour % 12) + m_GMToffset;
-    hour                     = (hour < 0) ? hour + 12 : hour;
-    hour                     = (hour >= 12) ? hour - 12 : hour;
-    float minute             = (float)atoi(strTime.substr(3, 2).c_str());
-    float second             = (float)atoi(strTime.substr(6, 2).c_str());
-    uint16_t ringColor       = COLOUR_GREEN;
-    uint16_t faceColor       = COLOUR_BLACK;
-    uint16_t handColor       = COLOUR_WHITE;
-    uint16_t secondHandColor = COLOUR_RED;
-    double handLenHour       = radius * 0.4;
-    double handLenMinute     = radius * 0.7;
-    double handLenSecond     = radius * 0.8;
-    double radiansHour       = 2 * pi * (((hour * 3600.0) + (minute * 60.0) + second) / (12.0 * 60.0 * 60.0));
-    double radiansMinute     = 2 * pi * (((minute * 60.0) + second) / (60.0 * 60.0));
-    double radiansSecond     = 2 * pi * (second / 60.0);
-    int dxh                  = int(handLenHour * sin(radiansHour));
-    int dyh                  = int(handLenHour * -cos(radiansHour));
-    int dxm                  = int(handLenMinute * sin(radiansMinute));
-    int dym                  = int(handLenMinute * -cos(radiansMinute));
-    int dxs                  = int(handLenSecond * sin(radiansSecond));
-    int dys                  = int(handLenSecond * -cos(radiansSecond));
-
-    // Draw the face
-    m_spDisplay->Ellipse(xCenter, yCenter, radius, radius, ringColor, false);
-    m_spDisplay->Ellipse(xCenter, yCenter, radius - 1, radius - 1, faceColor, true);
-    // Draw quarter dots
-    for (uint degDot = 0; degDot < 360; degDot += 30)
-    {
-        uint16_t colDot = (degDot % 90 == 0) ? COLOUR_BLUE : COLOUR_GRAY;
-        uint16_t sizDot = (degDot % 90 == 0) ? 2 : 1;
-        uint dxDot      = int((radius - sizDot) * sin(degDot * pi / 180));
-        uint dyDot      = int((radius - sizDot) * -cos(degDot * pi / 180));
-        m_spDisplay->Ellipse(xCenter + dxDot, yCenter + dyDot, sizDot, sizDot, colDot, true);
-    }
-    // Draw the hands
-    m_spDisplay->Line(xCenter, yCenter, xCenter + dxs, yCenter + dys, secondHandColor);
-    m_spDisplay->Line(xCenter, yCenter, xCenter + dxh, yCenter + dyh, handColor);
-    m_spDisplay->Line(xCenter, yCenter, xCenter + dxm, yCenter + dym, handColor);
-    // m_spDisplay->ellipse(xCenter, yCenter, 1, 1, faceColor, true);
-}
-
-int GPS_TFT::linePos(int nLine)
-{
-    if (nLine >= 0)
-        return (nLine + PAD_CHARS_Y) * TFT_LINE_HEIGHT;
+    else if (!data.bHasPosition)
+        centered("No GPS Position", 88);
     else
-        return m_spDisplay->Height() + 1 + ((nLine - PAD_CHARS_Y) * TFT_LINE_HEIGHT);
-}
-
-void GPS_TFT::drawText(int nLine, std::string strText, uint16_t color, bool bRightAlign, uint nPadding)
-{
-    int x = (!bRightAlign) ? 0 : m_spDisplay->Width() - (strText.length() * TFT_COL_WIDTH);
-    int y = linePos(nLine);
-    x += bRightAlign ? -nPadding : nPadding;
-    m_spDisplay->Text(strText.c_str(), x, y, color);
+    {
+        SetFont(get_terminus_font(18));
+        auto right = [this](const std::string& text, int y) {
+            Text(text.c_str(), static_cast<int>(Width()) - 1 - static_cast<int>(text.size() * getCharWidth()), y, COLOUR_WHITE);
+        };
+        right(data.strLatitude, 64);
+        right(data.strLongitude, 79);
+        right(m_altitudeFeet ? data.strAltitudeFeet : data.strAltitude, 94);
+    }
+    SetFont(get_terminus_font(12));
 }

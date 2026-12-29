@@ -4,35 +4,126 @@ cmake_minimum_required(VERSION 3.24)
 add_compile_definitions(WS281X_GPIO=18)
 
 # Set the display type
-add_compile_definitions(DISPLAY_ILI934X)
-#add_compile_definitions(DISPLAY_ILI948X)
+set(GPS_TFT_DISPLAY "ILI934X" CACHE STRING "Display: ILI934X, ILI948X, ST7796 or ST7735S_HAT")
+set_property(CACHE GPS_TFT_DISPLAY PROPERTY STRINGS ILI934X ILI948X ST7796 ST7735S_HAT)
+if(NOT GPS_TFT_DISPLAY MATCHES "^(ILI934X|ILI948X|ST7796|ST7735S_HAT)$")
+    message(FATAL_ERROR "Unsupported GPS_TFT_DISPLAY: ${GPS_TFT_DISPLAY}")
+endif()
+add_compile_definitions(DISPLAY_${GPS_TFT_DISPLAY})
 
 # For reduced memory you may need to limit the framebuffer size
 # and draw the display in quadrants (supports 1, 2 or 4). This was
 # required on the RP2040 but probably not needed on Pi.
-add_compile_definitions(DISPLAY_QUADRANTS=4)
+add_compile_definitions(DISPLAY_QUADRANTS=1)
 
 # Set additional GPIO pins used for display
-add_compile_definitions(TFT_LED_GPIO=22) # LED enable (optional)
-add_compile_definitions(TFT_DC_GPIO=24)  # Data/Command
-add_compile_definitions(TFT_RST_GPIO=25) # Reset
+if(GPS_TFT_DISPLAY STREQUAL "ST7735S_HAT")
+    add_compile_definitions(TFT_LED_GPIO=24 TFT_DC_GPIO=25 TFT_RST_GPIO=27)
+else()
+    add_compile_definitions(TFT_LED_GPIO=22 TFT_DC_GPIO=24 TFT_RST_GPIO=25)
+endif()
 
 project(gps_tft CXX)
 
-find_package(Boost REQUIRED)
-
 set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Find required packages
+find_package(Threads REQUIRED)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GPIOD REQUIRED IMPORTED_TARGET libgpiod>=2.0)
+endif()
+
+set(GPS_TFT_GPIO_CHIP "/dev/gpiochip0" CACHE FILEPATH "GPIO chip for BCM pin offsets")
 
 add_executable(gps_tft)
 target_link_libraries(
     gps_tft
     PRIVATE
         ws281x
-        pigpiod_if2
-    PUBLIC
-        Boost::headers
+        Threads::Threads
 )
 
 include(cmake/utilities.cmake)
 
 add_subdirectory(src)
+
+option(GPS_TFT_BUILD_TESTS "Build platform-independent tests" OFF)
+if(GPS_TFT_BUILD_TESTS)
+    enable_testing()
+    add_executable(framebuf_test tests/framebuf_test.cpp)
+    target_link_libraries(framebuf_test PRIVATE gps_tft_display)
+    add_test(NAME framebuf_test COMMAND framebuf_test)
+    add_executable(log_test tests/log_test.cpp)
+    target_link_libraries(log_test PRIVATE gps_tft_common)
+    add_test(NAME log_test COMMAND log_test)
+    add_executable(timemgr_test tests/timemgr_test.cpp)
+    target_include_directories(timemgr_test PRIVATE src)
+    target_link_libraries(timemgr_test PRIVATE gps_tft_common)
+    add_test(NAME timemgr_test COMMAND timemgr_test)
+    add_executable(timers_test tests/timers_test.cpp)
+    target_include_directories(timers_test PRIVATE src)
+    target_link_libraries(timers_test PRIVATE gps_tft_common)
+    add_test(NAME timers_test COMMAND timers_test)
+    add_executable(gps_parser_test tests/gps_parser_test.cpp src/gps/gps_parser.cpp)
+    target_include_directories(gps_parser_test PRIVATE src)
+    add_test(NAME gps_parser_test COMMAND gps_parser_test)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(pi_io_test tests/pi_io_test.cpp src/hardware/pi/io.cpp)
+        target_include_directories(pi_io_test PRIVATE src)
+        target_link_libraries(pi_io_test PRIVATE PkgConfig::GPIOD)
+        target_link_options(pi_io_test PRIVATE -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=write -Wl,--wrap=ioctl)
+        add_test(NAME pi_io_test COMMAND pi_io_test)
+        add_executable(gps_serial_test tests/gps_serial_test.cpp)
+        target_include_directories(gps_serial_test PRIVATE src)
+        target_link_libraries(gps_serial_test PRIVATE gps_tft_gps)
+        add_test(NAME gps_serial_test COMMAND gps_serial_test)
+        add_executable(gps_screen_test tests/gps_screen_test.cpp src/gps_tft.cpp src/gps/gpsdevice.cpp)
+        target_link_libraries(gps_screen_test PRIVATE gps_tft_gps gps_tft_hardware gps_tft_fonts)
+        add_test(NAME gps_screen_test COMMAND gps_screen_test)
+    endif()
+    add_executable(led_test tests/led_test.cpp src/hardware/led.cpp src/hardware/pi/led.cpp)
+    target_include_directories(led_test PRIVATE tests src)
+    target_link_libraries(led_test PRIVATE Threads::Threads)
+    add_test(NAME led_test COMMAND led_test)
+    add_executable(button_pi_test tests/button_pi_test.cpp src/hardware/pi/button.cpp)
+    target_include_directories(button_pi_test PRIVATE tests src)
+    target_link_libraries(button_pi_test PRIVATE Threads::Threads)
+    add_test(NAME button_pi_test COMMAND button_pi_test)
+    add_executable(touch_pi_test tests/touch_pi_test.cpp src/hardware/touch.cpp)
+    target_include_directories(touch_pi_test PRIVATE tests src src/common)
+    target_link_libraries(touch_pi_test PRIVATE gps_tft_display gps_tft_common Threads::Threads)
+    add_test(NAME touch_pi_test COMMAND touch_pi_test)
+    if(GPS_TFT_DISPLAY STREQUAL "ST7735S_HAT")
+        add_executable(st7735s_hat_test tests/st7735s_hat_test.cpp src/hardware/ili_tft.cpp src/hardware/pi/ili_tft.cpp)
+        target_include_directories(st7735s_hat_test PRIVATE tests)
+        target_compile_definitions(st7735s_hat_test PRIVATE DISPLAY_COLOUR_FORMAT=RGB666)
+        target_link_libraries(st7735s_hat_test PRIVATE gps_tft_display)
+        add_test(NAME st7735s_hat_test COMMAND st7735s_hat_test)
+    endif()
+    foreach(format RGB565 RGB666 RGB565_BYTE RGB666_BYTE RGB565_NIBBLE RGB666_NIBBLE)
+        add_executable(ili_transfer_test_${format} tests/ili_transfer_test.cpp src/hardware/ili_tft.cpp src/hardware/pi/ili_tft.cpp)
+        target_include_directories(ili_transfer_test_${format} PRIVATE tests)
+        target_compile_definitions(ili_transfer_test_${format} PRIVATE DISPLAY_COLOUR_FORMAT=${format})
+        target_link_libraries(ili_transfer_test_${format} PRIVATE gps_tft_display)
+        add_test(NAME ili_transfer_test_${format} COMMAND ili_transfer_test_${format})
+    endforeach()
+    add_executable(ili_transfer_test_RGB_order tests/ili_transfer_test.cpp src/hardware/ili_tft.cpp src/hardware/pi/ili_tft.cpp)
+    target_include_directories(ili_transfer_test_RGB_order PRIVATE tests)
+    target_compile_definitions(ili_transfer_test_RGB_order PRIVATE DISPLAY_COLOUR_FORMAT=RGB565 DISPLAY_COLOUR_ORDER=COLOUR_ORDER_RGB)
+    target_link_libraries(ili_transfer_test_RGB_order PRIVATE gps_tft_display)
+    add_test(NAME ili_transfer_test_RGB_order COMMAND ili_transfer_test_RGB_order)
+    foreach(variant standard restouch)
+        add_executable(ili_pico_controller_test_${variant} tests/ili_pico_controller_test.cpp src/hardware/ili_tft.cpp)
+        target_include_directories(ili_pico_controller_test_${variant} PRIVATE tests/pico_mock)
+        target_compile_definitions(ili_pico_controller_test_${variant} PRIVATE GPS_PLATFORM_PICO)
+        if(variant STREQUAL "restouch")
+            target_compile_definitions(ili_pico_controller_test_${variant} PRIVATE DISPLAY_PICO_RESTOUCH DISPLAY_COLOUR_FORMAT=RGB666_BYTE)
+        else()
+            target_compile_definitions(ili_pico_controller_test_${variant} PRIVATE DISPLAY_COLOUR_FORMAT=RGB565_NIBBLE)
+        endif()
+        target_link_libraries(ili_pico_controller_test_${variant} PRIVATE gps_tft_display)
+        add_test(NAME ili_pico_controller_test_${variant} COMMAND ili_pico_controller_test_${variant})
+    endforeach()
+endif()

@@ -1,6 +1,8 @@
 
 /*
- * Copyright (c) 2025 Erik Tkal
+ * GPS TFT Display Application for Raspberry Pi
+ *
+ * Copyright (c) 2025-2026 Erik Tkal
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -25,99 +27,167 @@
 #include <stdio.h>
 #include <vector>
 #include <thread>
-#include <boost/asio.hpp>
+#include <csignal>
+#include <memory>
+#include <string>
 
-#include "led.h"
-#include "gps.h"
+#include "hardware/led.h"
+#include "hardware/ili_tft.h"
+#include "gps/gps.h"
 #include "gps_tft.h"
+#include "common/thread_pool.h"
+#include "common/log.h"
+#include "display/display.h"
 
-#include <csignal> // For sigaction, SIGINT, etc.
+#define GPS_DEVICE "/dev/ttyACM0" // USB serial GPS
+// #define GPS_DEVICE "/dev/ttyS0"
 
-// #define GPS_DEVICE "/dev/ttyACM0"
-#define GPS_DEVICE "/dev/ttyS0"
+static volatile sig_atomic_t sg_stopRequested = 0;
 
-#if !defined(GPSD_GMT_OFFSET)
-#define GPSD_GMT_OFFSET 0.0
-#endif
-
-// Make the main device static so we can terminate it
-static GPS_TFT::Shared sg_spDevice;
-
-// Signal handler function
 void signalHandler(int signum)
 {
-    sg_spDevice->Stop();
+    (void)signum;
+    sg_stopRequested = 1;
 }
 
 int main()
 {
-    // Handle Ctrl-C
+    LogInfo("GPS TFT Application starting...");
+
+    // Set up signal handlers for clean shutdown
     struct sigaction sa;
-    // Initialize the sigaction struct
-    sa.sa_handler = signalHandler; // Set the custom handler function
-    sigemptyset(&sa.sa_mask);      // Clear the signal mask
-    sa.sa_flags = 0;               // No special flags
-    // Register the signal handler for SIGINT/SIGTERM
+    sa.sa_handler = signalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGKILL, &sa, NULL);
 
-    // Set up the thread pool
-    boost::asio::io_context ioc;
-    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_guard(ioc.get_executor());
-    // Create a pool of worker threads
-    const int num_threads = 2;
-    std::vector<std::thread> threads;
-    for (int i = 0; i < num_threads; ++i)
-    {
-        threads.emplace_back([&ioc]() {
-            ioc.run(); // Each thread calls run() to process handlers
-        });
-    }
+    // Create thread pool for background tasks (replaces boost::asio)
+    auto spThreadPool = std::make_shared<ThreadPool>(2);
 
     // Create the GPS object
-    GPS::Shared spGPS = std::make_shared<GPS>(ioc, GPS_DEVICE);
+    GPS::Shared spGPS = std::make_shared<GPS>(GPS_DEVICE);
     if (0 != spGPS->Initialize())
     {
+        fprintf(stderr, "Failed to initialize GPS\n");
         return 1;
     }
 
+    // Create the LED object if configured
     LED::Shared spLED;
 #if defined(WS281X_GPIO)
-    // Create the LED object
-    spLED = std::make_shared<LED_neo>(ioc, 1);
-    if (0 != spLED->Initialize())
+    try
     {
+        spLED = CreateNeoLED(1, WS281X_GPIO);
+        spLED->Initialize();
+        spLED->SetPixel(0, led_green);
+        spLED->Show();
+        LogInfo("LED (WS2812) initialized successfully");
+    }
+    catch (const std::exception& e)
+    {
+        fprintf(stderr, "Failed to initialize LED: %s\n", e.what());
         spLED.reset();
     }
 #endif
 
-    // Create the display.  ILI9341 or ILI9488, rotate 270 degrees
-#if defined(DISPLAY_ILI948X)
-    ILI_TFT::Shared spDisplay = std::make_shared<ILI948X>(R270DEG);
+    // Create the selected display, rotated 270 degrees for landscape
+    Display::Shared spDisplay;
+#if defined(DISPLAY_ST7735S_HAT)
+    spDisplay = std::make_shared<ST7735S_HAT>(MIRRORED90DEG);
+#elif defined(DISPLAY_ST7796)
+    spDisplay = std::make_shared<ST7796>(R270DEG);
+#elif defined(DISPLAY_ILI948X)
+    spDisplay = std::make_shared<ILI948X>(R270DEG);
 #elif defined(DISPLAY_ILI934X)
-    ILI_TFT::Shared spDisplay = std::make_shared<ILI934X>(R270DEG);
+    spDisplay = std::make_shared<ILI934X>(R270DEG);
 #else
-#error Unsupported display specified
+#error "Unsupported display specified"
 #endif
 
-    // Create the GPS_TFT display object
-    sg_spDevice = std::make_shared<GPS_TFT>(spDisplay, spGPS, spLED, GPSD_GMT_OFFSET);
-
-    if (!sg_spDevice->Initialize())
+    if (!spDisplay)
     {
+        fprintf(stderr, "Failed to create display\n");
         return 1;
     }
 
-    // Run the show
-    sg_spDevice->Run();
-    work_guard.reset();
-
-    // Wait for all worker threads to finish
-    for (std::thread& t : threads)
+    try
     {
-        t.join();
+        spDisplay->Initialize();
+        LogInfo("Display initialized: " + std::to_string(spDisplay->Width()) + " x " + std::to_string(spDisplay->Height()));
+        spDisplay->Clear();
+        spDisplay->Show();
     }
+    catch (const std::exception& e)
+    {
+        fprintf(stderr, "Failed to initialize display: %s\n", e.what());
+        return 1;
+    }
+
+    // Create the GPS_TFT display object
+    auto spDevice = std::make_shared<GPS_TFT>(spDisplay, spGPS, spLED);
+
+    if (!spDevice->Initialize())
+    {
+        fprintf(stderr, "Failed to initialize GPS_TFT\n");
+        return 1;
+    }
+
+#if defined(DISPLAY_ST7735S_HAT)
+    auto key1 = std::make_shared<Button>(BUTTON_KEY1);
+    key1->SetEventCallback(spDevice.get(), [](void* context, uint pin, ButtonEvent event) {
+        static_cast<GPS_TFT*>(context)->QueueButtonEvent(pin, event);
+    });
+    auto key3 = std::make_shared<Button>(BUTTON_KEY3);
+    key3->SetEventCallback(spDevice.get(), [](void* context, uint pin, ButtonEvent event) {
+        static_cast<GPS_TFT*>(context)->QueueButtonEvent(pin, event);
+    });
+    try
+    {
+        key1->Initialize();
+        key3->Initialize();
+    }
+    catch (const std::exception& e)
+    {
+        fprintf(stderr, "Failed to initialize HAT Key1 or Key3: %s\n", e.what());
+        std::static_pointer_cast<ST7735S_HAT>(spDisplay)->Stop();
+        return 1;
+    }
+#endif
+
+    LogInfo("Starting main event loop...");
+
+    // Start the GPS_TFT system
+    spDevice->Start();
+
+    // Run the main event loop
+    // This calls DoWork() on each component periodically without blocking
+    while (!sg_stopRequested)
+    {
+        // Call DoWork on GPS_TFT to process GPS UART data and update display
+        spDevice->DoWork();
+
+        // Call DoWork on LED to handle blink timers
+        if (spLED)
+        {
+            spLED->DoWork();
+        }
+
+        // Small sleep to prevent busy-waiting
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    LogInfo("Cleaning up and exiting...");
+#if defined(DISPLAY_ST7735S_HAT)
+    key1.reset();
+    key3.reset();
+#endif
+    spDevice->Stop();
+#if defined(DISPLAY_ST7735S_HAT)
+    std::static_pointer_cast<ST7735S_HAT>(spDisplay)->Stop();
+#endif
+
+    spThreadPool->Shutdown();
 
     return 0;
 }
